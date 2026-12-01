@@ -34,7 +34,7 @@ from urllib.error import HTTPError
 from urllib.request import urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 UPDATE_REPOSITORY = "stashforge/tick"
 
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "studytimer"
@@ -64,6 +64,22 @@ USE_COLOR = (sys.stdout.isatty() and "NO_COLOR" not in os.environ
 
 def c(code, s):
     return f"\033[{code}m{s}\033[0m" if USE_COLOR else str(s)
+
+
+def error_color(code, text):
+    if (sys.stderr.isatty() and "NO_COLOR" not in os.environ
+            and os.environ.get("TERM") != "dumb"):
+        return f"\033[{code}m{text}\033[0m"
+    return text
+
+
+def error_message(message):
+    return f"{error_color('1;31', 'error:')} {message}"
+
+
+def fail(message, status=1):
+    print(error_message(message), file=sys.stderr)
+    raise SystemExit(status)
 
 
 # ---------- config / log ----------
@@ -187,7 +203,7 @@ def parse_duration(s):
         h, mi, se = (int(x or 0) for x in m.groups())
         return h * 3600 + mi * 60 + se
     except (ValueError, OverflowError):
-        raise argparse.ArgumentTypeError(f"bad duration {s!r} (try 25, 45m, 1h30m, 90s)")
+        raise argparse.ArgumentTypeError("expected a duration such as 25, 45m, 1h30m, or 90s")
 
 
 def positive_duration(value):
@@ -198,7 +214,10 @@ def positive_duration(value):
 
 
 def nonnegative_int(value):
-    number = int(value)
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a whole number") from None
     if number < 0:
         raise argparse.ArgumentTypeError("must be zero or greater")
     return number
@@ -469,7 +488,7 @@ class Keys:
         except (EOFError, KeyboardInterrupt):
             print()
         except argparse.ArgumentTypeError as e:
-            print(e, file=sys.stderr)
+            print(error_message(str(e)), file=sys.stderr)
         finally:
             tty.setcbreak(self.fd)
             if self.live:
@@ -1281,7 +1300,7 @@ def cmd_goal(a):
         print(f"Daily goal: {fmt_dur(g * 60) if g else 'off'}")
         return
     if a.duration % 60:
-        sys.exit("daily goal must be a whole number of minutes (use 0 to turn it off)")
+        fail("daily goal must be a whole number of minutes (use 0 to turn it off)")
     CFG["goal_min"] = a.duration // 60
     save_config(CFG)
     print(f"Daily goal set to {fmt_dur(a.duration) if a.duration else 'off'}")
@@ -1295,7 +1314,7 @@ def cmd_config(a):
         print(f"\n{CONF_FILE}")
         return
     if a.key not in DEFAULTS:
-        sys.exit(f"unknown key {a.key!r}. keys: {', '.join(shared_keys)}")
+        fail(f"unknown key {a.key!r}. keys: {', '.join(shared_keys)}")
     if a.value is None:
         print(CFG[a.key])
         return
@@ -1304,7 +1323,7 @@ def cmd_config(a):
         v = a.value.lower()
         if v not in ("1", "true", "yes", "on", "0", "false", "no", "off"):
             hint = "  (to set a sound file use: tick config sound_file <path>)" if a.key == "sound" else ""
-            sys.exit(f"{a.key} expects true/false, got {a.value!r}{hint}")
+            fail(f"{a.key} expects true/false, got {a.value!r}{hint}")
         CFG[a.key] = v in ("1", "true", "yes", "on")
     elif isinstance(cur, str):
         CFG[a.key] = a.value
@@ -1313,7 +1332,7 @@ def cmd_config(a):
         try:
             CFG[a.key] = parse(a.value)
         except (ValueError, argparse.ArgumentTypeError) as e:
-            sys.exit(f"invalid value for {a.key}: {e}")
+            fail(f"invalid value for {a.key}: {e}")
     save_config(CFG)
     print(f"{a.key} = {CFG[a.key]}")
 
@@ -1406,16 +1425,28 @@ def add_shared_commands(sub):
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
+def invalid_value_message(name, value, reason):
+    shown = value if value and value.isprintable() and not any(char.isspace() for char in value) else repr(value)
+    reason = reason.rstrip(".")
+    return f"invalid value for {error_color('1;33', name)}: {error_color('1;33', shown)}. {reason[:1].upper() + reason[1:]}."
+
+
 def reminder_time(value):
     match = re.fullmatch(r"([0-9]{1,2})(?::([0-9]{2}))?\s*(am|pm)?", value.strip(), re.I)
     if match:
         hour, minute, suffix = match.groups()
         h, m = int(hour), int(minute or 0)
-        if suffix and 1 <= h <= 12 and m < 60:
+        if m >= 60:
+            raise argparse.ArgumentTypeError("minutes must be between 00 and 59")
+        if suffix and not 1 <= h <= 12:
+            raise argparse.ArgumentTypeError("hours with AM or PM must be between 1 and 12")
+        if not suffix and minute is not None and h >= 24:
+            raise argparse.ArgumentTypeError("hours in 24-hour time must be between 00 and 23")
+        if suffix:
             return f"{h % 12 + (12 if suffix.lower() == 'pm' else 0):02d}:{m:02d}"
-        if not suffix and minute is not None and h < 24 and m < 60:
+        if minute is not None:
             return f"{h:02d}:{m:02d}"
-    raise argparse.ArgumentTypeError("use a valid time such as 09:30, 9:30am, or '9:30 PM'")
+    raise argparse.ArgumentTypeError("expected HH:MM or a time with AM/PM, such as 09:30 or 9:30am")
 
 
 def reminder_days(value):
@@ -1441,7 +1472,15 @@ def system_zone():
 def timezone_policy(value):
     value = value.strip()
     aliases = {"system": "system", "local-fixed": "local-fixed", "utc": "UTC"}
-    return aliases.get(value.lower(), value)
+    policy = aliases.get(value.lower(), value)
+    if policy not in ("system", "local-fixed"):
+        try:
+            ZoneInfo(policy)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise argparse.ArgumentTypeError(
+                "unknown time zone; use a name such as UTC or Asia/Kolkata"
+            ) from None
+    return policy
 
 
 def reminder_zone(policy, local):
@@ -1450,24 +1489,77 @@ def reminder_zone(policy, local):
 
 def reminder_window(value):
     parts = re.split(r"\s*(?:\.\.|-)\s*", value.strip())
-    if len(parts) == 2:
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError(
+            "expected a clock-time range such as 08:00-21:00 or 10pm-2am. Use --from and --until for dates"
+        )
+    times = []
+    for endpoint, clock in zip(("start", "end"), parts):
         try:
-            return tuple(map(reminder_time, parts))
-        except argparse.ArgumentTypeError:
-            pass
-    raise argparse.ArgumentTypeError("use two clock times, e.g. 08:00-21:00 or '10pm-2am'; use --from and --until for dates")
+            times.append(reminder_time(clock))
+        except argparse.ArgumentTypeError as error:
+            raise argparse.ArgumentTypeError(f"{endpoint} time: {error}") from None
+    return tuple(times)
+
+
+def validated_calendar_date(value):
+    year, month, day = map(int, value.split("-"))
+    if year == 0:
+        raise argparse.ArgumentTypeError("the year must be between 0001 and 9999")
+    if not 1 <= month <= 12:
+        raise argparse.ArgumentTypeError("the month must be between 01 and 12")
+    if day == 0:
+        raise argparse.ArgumentTypeError("the day must start at 01")
+    last_day = calendar.monthrange(year, month)[1]
+    if day > last_day:
+        raise argparse.ArgumentTypeError(f"{calendar.month_name[month]} {year} has {last_day} days")
+    return value
+
+
+MONTH_NAMES = {
+    name: number
+    for number, full in enumerate(
+        "january february march april may june july august september october november december".split(), 1
+    )
+    for name in (full, full[:3])
+}
+WEEKDAY_NAMES = {
+    name: number
+    for number, full in enumerate("monday tuesday wednesday thursday friday saturday sunday".split())
+    for name in (full, full[:3])
+}
+WEEKDAY_NAMES.update(tues=1, weds=2, thur=3, thurs=3)
+EXPLICIT_DATE = (
+    r"[0-9]{4}(?:-[0-9]{2}-[0-9]{2}|/[0-9]{2}/[0-9]{2})"
+    r"|[0-9]{1,2} +[a-z]+ +[0-9]{4}"
+    r"|[a-z]+ +[0-9]{1,2} +[0-9]{4}"
+)
+
+
+def normalize_explicit_date(value):
+    if value[0].isdigit() and ("-" in value or "/" in value):
+        return validated_calendar_date(value.replace("/", "-"))
+    first, second, year = value.lower().split()
+    day, month = (first, second) if first.isdigit() else (second, first)
+    if month not in MONTH_NAMES:
+        raise argparse.ArgumentTypeError(f"unknown month {month!r}; use an English month name such as Feb")
+    return validated_calendar_date(f"{year}-{MONTH_NAMES[month]:02d}-{int(day):02d}")
 
 
 def reminder_boundary(value):
-    match = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2})(?:[ T](.+))?", value.strip())
-    if match:
-        day, clock = match.groups()
+    match = re.fullmatch(rf"({EXPLICIT_DATE})(?:[ T](.+))?", value.strip(), re.IGNORECASE)
+    if not match:
+        raise argparse.ArgumentTypeError(
+            "expected YYYY-MM-DD, YYYY/MM/DD, or a date such as 29 Feb 2028, optionally followed by a time such as 2pm"
+        )
+    raw_date, clock = match.groups()
+    day = normalize_explicit_date(raw_date)
+    if clock:
         try:
-            date.fromisoformat(day)
-        except ValueError:
-            raise argparse.ArgumentTypeError(f"invalid calendar date: {day}") from None
-        return f"{day} {reminder_time(clock)}" if clock else day
-    raise argparse.ArgumentTypeError("use YYYY-MM-DD or 'YYYY-MM-DD 2pm'")
+            return f"{day} {reminder_time(clock)}"
+        except argparse.ArgumentTypeError as error:
+            raise argparse.ArgumentTypeError(f"invalid time {clock!r}: {error}") from None
+    return day
 
 
 def boundary_wall(value, end=False):
@@ -1488,7 +1580,7 @@ def window_length(start, end):
 
 
 def upcoming_reminders(rule, zone, now, limit):
-    _, at, days, _, _, every, opens, closes, start, end, on_date, month_day, paused, at_start, _, _, _ = rule
+    _, at, days, _, _, every, opens, closes, start, end, on_date, month_day, paused, at_start, _, _, _, _ = rule
     if paused == "manual":
         return
     if paused:
@@ -1541,7 +1633,7 @@ def upcoming_reminders(rule, zone, now, limit):
 
 
 REMINDER_FIELDS = ("name", "at", "days", "zone", "action", "every_sec", "opens", "closes",
-                   "starts", "ends", "on_date", "month_day", "paused", "at_start", "description", "id", "changed")
+                   "starts", "ends", "on_date", "month_day", "paused", "at_start", "description", "id", "changed", "due_at")
 REMINDER_COLUMNS = ", ".join(REMINDER_FIELDS)
 
 
@@ -1562,12 +1654,24 @@ def reminder_store():
                 "opens": "TEXT", "closes": "TEXT", "starts": "TEXT", "ends": "TEXT",
                 "on_date": "TEXT", "month_day": "INTEGER", "paused": "TEXT", "id": "TEXT",
                 "changed": "TEXT", "at_start": "INTEGER NOT NULL DEFAULT 0",
-                "description": "TEXT NOT NULL DEFAULT ''",
+                "description": "TEXT NOT NULL DEFAULT ''", "due_at": "TEXT",
             }
             for column, definition in additions.items():
                 if column not in columns:
                     db.execute(f"ALTER TABLE reminders ADD COLUMN {column} {definition}")
             db.execute("UPDATE reminders SET id = lower(hex(randomblob(16))) WHERE id IS NULL")
+            db.execute("""CREATE TABLE IF NOT EXISTS reminder_numbers (
+                number INTEGER PRIMARY KEY AUTOINCREMENT, reminder_id TEXT NOT NULL UNIQUE
+            )""")
+            db.execute("""INSERT INTO reminder_numbers (reminder_id)
+                          SELECT id FROM reminders
+                          WHERE id NOT IN (SELECT reminder_id FROM reminder_numbers)
+                          ORDER BY rowid""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS assign_reminder_number
+                          AFTER INSERT ON reminders
+                          BEGIN
+                              INSERT INTO reminder_numbers (reminder_id) VALUES (NEW.id);
+                          END""")
             db.execute("""CREATE TABLE IF NOT EXISTS reminder_history (
                 reminder_id TEXT NOT NULL, name TEXT NOT NULL, wall TEXT NOT NULL,
                 scheduled TEXT NOT NULL, attempted TEXT NOT NULL, action TEXT NOT NULL,
@@ -1580,8 +1684,44 @@ def reminder_store():
     return db
 
 
-def show_reminder(rule, local, now, limit, compact=False):
-    name, at, days, policy, action, every, opens, closes, start, end, on_date, month_day, paused, at_start, description, _, _ = rule
+def one_time_occurrence(rule, zone):
+    _, at, _, _, _, _, _, _, start, end, on_date, _, _, _, _, _, _, due_at = rule
+    if due_at:
+        return datetime.fromisoformat(due_at), due_at
+    wall = datetime.fromisoformat(f"{on_date}T{at}")
+    lower = boundary_wall(start)
+    upper = boundary_wall(end, end=True)
+    if (lower and wall < lower) or (upper and wall > upper):
+        return None, None
+    due = wall.replace(tzinfo=zone, fold=0).astimezone(timezone.utc)
+    if due.astimezone(zone).replace(tzinfo=None) != wall:
+        return None, None
+    return due, wall.isoformat()
+
+
+def one_time_status(db, rule, due, wall, now):
+    paused, reminder_id = rule[12], rule[15]
+    if wall:
+        attempt = db.execute(
+            "SELECT status FROM reminder_history WHERE reminder_id = ? AND wall = ?",
+            (reminder_id, wall),
+        ).fetchone()
+        if attempt:
+            return {"dispatched": "Delivered", "dispatching": "Delivering"}.get(
+                attempt[0], attempt[0].capitalize()), None
+    if paused == "manual":
+        return "Paused", None
+    if paused:
+        expiry = datetime.fromisoformat(paused)
+        if expiry > now:
+            return "Paused", max(due, expiry) if due else None
+    if due is None:
+        return "No upcoming alerts", None
+    return ("Overdue" if due <= now else "Scheduled"), due
+
+
+def show_reminder(db, rule, local, now, limit, number=None, id_width=2):
+    name, at, days, policy, action, every, opens, closes, start, end, on_date, month_day, paused, at_start, description, reminder_id, _, due_at = rule
     zone = reminder_zone(policy, local)
     zone_text = f"follows system ({local[1] or 'local time'})" if policy == "system" else f"{policy} (fixed)"
     day_text = {"mon,tue,wed,thu,fri,sat,sun": "every day",
@@ -1592,7 +1732,21 @@ def show_reminder(rule, local, now, limit, compact=False):
                   f"paused until {datetime.fromisoformat(paused).astimezone(zone):%a %Y-%m-%d %H:%M %Z}"
                   if paused and datetime.fromisoformat(paused) > now else "")
     times = []
-    for instant in upcoming_reminders(rule, zone, now, limit):
+    once = bool(due_at or on_date)
+    status = None
+    if once:
+        due, wall = one_time_occurrence(rule, zone)
+        status, available = one_time_status(db, rule, due, wall, now)
+        if due_at:
+            cadence = f"Once · {due.astimezone(zone):%Y-%m-%d %H:%M:%S %Z}"
+            if policy == "system":
+                zone_text = f"fixed instant, displayed in system time ({local[1] or 'local time'})"
+        listed_time = available or (due if number is not None else None)
+        occurrences = (listed_time,) if listed_time else ()
+    else:
+        occurrences = upcoming_reminders(rule, zone, now, limit)
+        status = "Paused" if pause_text else None
+    for instant in occurrences:
         scheduled = instant.astimezone(zone)
         clock_format = "%H:%M:%S" if scheduled.second else "%H:%M"
         date_format = f"%a %Y-%m-%d {clock_format} %Z"
@@ -1600,10 +1754,16 @@ def show_reminder(rule, local, now, limit, compact=False):
         if policy != "system" and policy != local[1]:
             line += instant.astimezone(local[0]).strftime(f" ({date_format} system time)")
         times.append(line)
-    if compact:
-        next_alert = c("36", times[0]) if times else "No upcoming alerts"
-        print(f"{c('1', name)}  {next_alert}  {c('2', cadence)}  {action}"
-              + (f"  ({pause_text})" if pause_text else ""))
+    if number is not None:
+        status = status or ("Scheduled" if times else "No upcoming alerts")
+        details = [c("36", status), *times[:1]]
+        if status == "Paused" and (not once or not available):
+            details.append(pause_text)
+        if not once:
+            details.append(c("2", cadence.replace(" · ", ", ", 1)))
+        details.append(action)
+        print(f"{c('2', str(number).ljust(id_width))}  {c('1', name)}")
+        print(" " * (id_width + 2) + " · ".join(details))
         return
 
     if description:
@@ -1626,28 +1786,93 @@ def show_reminder(rule, local, now, limit, compact=False):
         print(f"  {c('1', 'Until')}      {end} (inclusive)")
     print(f"  {c('1', 'Time zone')}  {zone_text}")
     print(f"  {c('1', 'Action')}     {action}")
-    if pause_text:
-        print(f"  {c('1', 'Status')}     {pause_text}")
+    if status:
+        print(f"  {c('1', 'Status')}     {pause_text if status == 'Paused' else status}")
     if times:
-        print(f"  {c('1', 'Next alert' if limit == 1 else 'Next alerts')}")
+        heading = "Originally due" if status == "Overdue" else "Next alert" if limit == 1 or once else "Next alerts"
+        print(f"  {c('1', heading)}")
         for line in times:
             print(f"    {c('36', line)}")
-    else:
+    elif status is None:
         print("  No upcoming alerts.")
 
 
 def calendar_date(value):
-    normalized = reminder_boundary(value)
-    if len(normalized) != 10:
-        raise argparse.ArgumentTypeError("use a date without a time")
-    return normalized
+    day = value.strip()
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+        raise argparse.ArgumentTypeError("expected YYYY-MM-DD, for example 2028-02-29")
+    return validated_calendar_date(day)
+
+
+def reminder_date(value):
+    day = value.strip().lower()
+    if day in ("today", "tomorrow") or day in WEEKDAY_NAMES:
+        return value.strip()
+    if re.fullmatch(EXPLICIT_DATE, day):
+        return normalize_explicit_date(day)
+    raise argparse.ArgumentTypeError(
+        "expected YYYY-MM-DD, YYYY/MM/DD, a date such as 29 Feb 2028, today, tomorrow, or a weekday like mon"
+    )
+
+
+def resolve_reminder_date(value, at, zone, now):
+    day = value.lower()
+    if day not in ("today", "tomorrow") and day not in WEEKDAY_NAMES:
+        return day
+    local_day = now.astimezone(zone).date()
+    weekday = WEEKDAY_NAMES.get(day)
+    offset = (weekday - local_day.weekday()) % 7 if weekday is not None else int(day == "tomorrow")
+    target = local_day + timedelta(days=offset)
+    wall = datetime.fromisoformat(f"{target.isoformat()}T{at}")
+    due = wall.replace(tzinfo=zone, fold=0).astimezone(timezone.utc)
+    if due <= now:
+        if weekday is not None:
+            target += timedelta(days=7)
+            wall += timedelta(days=7)
+            due = wall.replace(tzinfo=zone, fold=0).astimezone(timezone.utc)
+        else:
+            fail(invalid_value_message("--date", value, f"{at} has already passed in the reminder's time zone"), 2)
+    if due.astimezone(zone).replace(tzinfo=None) != wall:
+        fail(invalid_value_message("--date", value, f"{at} does not exist on {target} in the reminder's time zone"), 2)
+    return target.isoformat()
 
 
 def month_day_number(value):
-    number = int(value)
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a whole number") from None
     if not 1 <= number <= 31:
         raise argparse.ArgumentTypeError("use a day from 1 to 31")
     return number
+
+
+def relative_duration(value):
+    if not re.fullmatch(r"(?:[0-9]+[yMwdhms])+", value):
+        raise argparse.ArgumentTypeError("use a positive duration such as 18h or 1y6M5d3h20m40s")
+    parts = re.findall(r"([0-9]+)([yMwdhms])", value)
+    units = {unit: int(amount) for amount, unit in parts}
+    if len(parts) != len(units) or not any(units.values()):
+        raise argparse.ArgumentTypeError("use a positive duration with each unit at most once")
+    return units
+
+
+def relative_deadline(units, zone, now):
+    months = 12 * units.get("y", 0) + units.get("M", 0)
+    days = 7 * units.get("w", 0) + units.get("d", 0)
+    if months or days:
+        wall = now.astimezone(zone).replace(tzinfo=None)
+        if months:
+            year, month_index = divmod(wall.year * 12 + wall.month - 1 + months, 12)
+            month = month_index + 1
+            wall = wall.replace(year=year, month=month,
+                                day=min(wall.day, calendar.monthrange(year, month)[1]))
+        wall += timedelta(days=days)
+        now = wall.replace(tzinfo=zone, fold=0).astimezone(timezone.utc)
+        if now.astimezone(zone).replace(tzinfo=None) != wall:
+            raise ValueError("Duration lands on a nonexistent local time. Choose another duration.")
+    return now + timedelta(hours=units.get("h", 0), minutes=units.get("m", 0),
+                           seconds=units.get("s", 0))
 
 
 def reminder_settings(args, existing, local, now):
@@ -1657,9 +1882,11 @@ def reminder_settings(args, existing, local, now):
         values.update(at="", days=reminder_days("all"), zone="system", action="notify",
                       at_start=0, description="", id=uuid.uuid4().hex)
     if args.at is not None:
-        values.update(at=args.at, every_sec=None, opens=None, closes=None, at_start=0)
+        values.update(at=args.at, every_sec=None, opens=None, closes=None, at_start=0, due_at=None)
     if args.every is not None:
-        values.update(at="", every_sec=args.every)
+        if existing and (values["on_date"] or values["due_at"]) and not (args.days or args.month_day):
+            raise ValueError("To switch a one-time reminder to --every, choose a recurrence with --days (e.g. all) or --month-day.")
+        values.update(at="", every_sec=args.every, due_at=None)
     if args.between:
         values["opens"], values["closes"] = args.between
     for field, value in (("starts", args.from_date), ("ends", args.until)):
@@ -1678,7 +1905,16 @@ def reminder_settings(args, existing, local, now):
                 raise ValueError("Cannot identify the system time zone by name. Pass a named zone such as Asia/Kolkata.")
             policy = local[1]
         values["zone"] = policy
-    reminder_zone(values["zone"], local)
+    zone = reminder_zone(values["zone"], local)
+    if args.in_duration is not None or values["due_at"]:
+        if any(value is not None for value in (args.between, args.from_date, args.until,
+                                               args.date, args.month_day, args.days, args.at_start)):
+            raise ValueError("Use --in without window, date, or recurrence options.")
+        if args.in_duration is not None:
+            due_at = relative_deadline(args.in_duration, zone, now).isoformat()
+            values.update(at="", every_sec=None, opens=None, closes=None, at_start=0,
+                          starts=None, ends=None, on_date=None, month_day=None,
+                          days=reminder_days("all"), due_at=due_at)
     every, opens, closes = (values[key] for key in ("every_sec", "opens", "closes"))
     if args.at_start is not None:
         if args.at_start and not every:
@@ -1690,6 +1926,8 @@ def reminder_settings(args, existing, local, now):
         raise ValueError("--every cannot exceed the duration of the daily window.")
     if values["on_date"] and every:
         raise ValueError("--date requires a fixed --at time.")
+    if values["on_date"]:
+        values["on_date"] = resolve_reminder_date(values["on_date"], values["at"], zone, now)
     lower = boundary_wall(values["starts"])
     upper = boundary_wall(values["ends"], end=True)
     if lower and upper and lower > upper:
@@ -1700,24 +1938,28 @@ def reminder_settings(args, existing, local, now):
 
 def pause_expiry(args, zone, now):
     wall = now.astimezone(zone).replace(tzinfo=None)
-    if args.duration:
+    if args.duration is not None:
         duration = args.duration.strip()
-        duration = duration[:-1] + "mo" if duration.endswith("M") else duration.lower()
-        calendar_duration = re.fullmatch(r"([1-9][0-9]*)(d|mo)", duration)
-        if not calendar_duration:
-            return now + timedelta(seconds=positive_duration(duration))
-        count = int(calendar_duration[1])
-        if calendar_duration[2] == "d":
-            target = wall + timedelta(days=count)
-        else:
-            year, month = divmod(wall.year * 12 + wall.month - 1 + count, 12)
-            month += 1
-            target = wall.replace(year=year, month=month,
-                                  day=min(wall.day, calendar.monthrange(year, month)[1]))
-    elif args.until:
+        if re.fullmatch(r"[0-9]+mo", duration, re.IGNORECASE):
+            duration = duration[:-2] + "M"
+        try:
+            units = relative_duration(duration)
+        except argparse.ArgumentTypeError as error:
+            try:
+                return now + timedelta(seconds=positive_duration(duration))
+            except argparse.ArgumentTypeError:
+                raise error from None
+        return relative_deadline(units, zone, now)
+    if args.until is not None:
         try:
             clock = reminder_time(args.until)
-        except argparse.ArgumentTypeError:
+        except argparse.ArgumentTypeError as error:
+            if not re.match(rf"(?:{EXPLICIT_DATE}|[0-9]{{4}}[-/])", args.until.strip(), re.IGNORECASE):
+                if re.match(r"[0-9]{1,2}(?::|\s*[ap]m)", args.until.strip(), re.I):
+                    raise error from None
+                raise argparse.ArgumentTypeError(
+                    "expected a time such as 9am or a date such as 2028-02-29"
+                ) from None
             target = boundary_wall(reminder_boundary(args.until))
         else:
             hour, minute = map(int, clock.split(":"))
@@ -1741,12 +1983,15 @@ def pause_expiry(args, zone, now):
     return instant
 
 
-def reminder_history(db, name, limit, zone):
+def reminder_history(db, selector, limit, zone):
     query = "SELECT name, scheduled, attempted, action, status, detail FROM reminder_history"
     params = ()
-    if name:
+    if selector and selector.startswith(":"):
+        query += " WHERE reminder_id = (SELECT reminder_id FROM reminder_numbers WHERE number = ?)"
+        params = (selector[1:],)
+    elif selector:
         query += " WHERE name = ?"
-        params = (name,)
+        params = (selector,)
     rows = db.execute(query + " ORDER BY attempted DESC LIMIT ?", (*params, limit)).fetchall()
     if not rows:
         print("No delivery history.")
@@ -1756,8 +2001,22 @@ def reminder_history(db, name, limit, zone):
               + (f"  {detail}" if detail else ""))
 
 
+def saved_reminder(db, selector):
+    query = f"SELECT {REMINDER_COLUMNS} FROM reminders WHERE "
+    if selector.startswith(":"):
+        query += "id = (SELECT reminder_id FROM reminder_numbers WHERE number = ?)"
+        parameter = selector[1:]
+    else:
+        query += "name = ?"
+        parameter = selector
+    rule = db.execute(query, (parameter,)).fetchone()
+    if rule is None:
+        fail(f"no reminder matching {selector!r}.")
+    return rule
+
+
 def cmd_remind(args):
-    command = args.reminder_cmd
+    command = "remove" if args.reminder_cmd == "rm" else args.reminder_cmd
     database = DATA_DIR / "reminders.sqlite3"
     try:
         local = system_zone()
@@ -1766,24 +2025,36 @@ def cmd_remind(args):
             print("No reminders yet." if command == "list" else "No delivery history.")
             return
         if not database.exists() and command != "add":
-            sys.exit(f"No reminder named {args.name!r}.")
+            fail(f"no reminder matching {(args.names[0] if command == 'remove' else args.name)!r}.")
         with closing(reminder_store()) as db:
             if command == "list":
-                rules = db.execute(f"SELECT {REMINDER_COLUMNS} FROM reminders ORDER BY name").fetchall()
+                rules = db.execute(f"""SELECT reminder_numbers.number, {REMINDER_COLUMNS}
+                                       FROM reminders JOIN reminder_numbers ON reminders.id = reminder_numbers.reminder_id
+                                       ORDER BY name""").fetchall()
                 if not rules:
                     print("No reminders yet.")
-                for rule in rules:
-                    show_reminder(rule, local, now, 1, compact=True)
+                id_width = max(2, max(len(str(row[0])) for row in rules))
+                print(c("38;5;240", f"{'ID':<{id_width}}  Reminder"))
+                for number, *rule in rules:
+                    show_reminder(db, rule, local, now, 1, number=number, id_width=id_width)
+                print(c("2", f"Use :{rules[0][0]} to select by ID."))
                 return
             if command == "log":
                 reminder_history(db, args.name, args.limit, local[0])
                 return
+            if command == "remove":
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    names = dict.fromkeys(saved_reminder(db, selector)[0] for selector in args.names)
+                    db.executemany("DELETE FROM reminders WHERE name = ?", [(name,) for name in names])
+                for name in names:
+                    print(c("1;32", f"Removed {name}"))
+                return
             if command == "test":
-                row = db.execute("SELECT action, description FROM reminders WHERE name = ?", (args.name,)).fetchone()
-                if row is None:
-                    sys.exit(f"No reminder named {args.name!r}.")
-                print(f"Testing {args.name} ({row[0]}).", flush=True)
-                result = launch_reminder(args.name, *row)
+                rule = saved_reminder(db, args.name)
+                name, action, description = rule[0], rule[4], rule[-4]
+                print(f"Testing {name} ({action}).", flush=True)
+                result = launch_reminder(name, action, description)
                 try:
                     status = result.wait()
                 except KeyboardInterrupt:
@@ -1797,13 +2068,16 @@ def cmd_remind(args):
             with db:
                 if command != "show":
                     db.execute("BEGIN IMMEDIATE")
-                rule = db.execute(f"SELECT {REMINDER_COLUMNS} FROM reminders WHERE name = ?",
-                                  (args.name,)).fetchone()
-                if rule is None and command != "add":
-                    sys.exit(f"No reminder named {args.name!r}.")
+                if command == "add":
+                    rule = db.execute(f"SELECT {REMINDER_COLUMNS} FROM reminders WHERE name = ?",
+                                      (args.name,)).fetchone()
+                else:
+                    rule = saved_reminder(db, args.name)
+                    args.name = rule[0]
                 if command in ("add", "edit"):
                     if command == "add" and rule is not None:
-                        sys.exit(f"A reminder named {args.name!r} already exists. Use tick remind edit.")
+                        fail(f"a reminder named {args.name!r} already exists. Use tick remind edit.")
+                    previous_rule = rule
                     rule = reminder_settings(args, rule, local, now)
                     if command == "add":
                         placeholders = ", ".join("?" for _ in REMINDER_FIELDS)
@@ -1811,26 +2085,31 @@ def cmd_remind(args):
                     else:
                         assignments = ", ".join(f"{field} = ?" for field in REMINDER_FIELDS[1:])
                         db.execute(f"UPDATE reminders SET {assignments} WHERE name = ?", (*rule[1:], args.name))
-                elif command == "remove":
-                    db.execute("DELETE FROM reminders WHERE name = ?", (args.name,))
                 elif command in ("pause", "resume"):
                     paused = None
                     if command == "pause":
-                        expiry = pause_expiry(args, reminder_zone(rule[3], local), now)
+                        try:
+                            expiry = pause_expiry(args, reminder_zone(rule[3], local), now)
+                        except (ValueError, OverflowError, argparse.ArgumentTypeError) as error:
+                            flag, value = ("--until", args.until) if args.until is not None else ("--for", args.duration)
+                            fail(invalid_value_message(flag, value, str(error)), 2)
                         paused = expiry.isoformat() if expiry else "manual"
                     db.execute("UPDATE reminders SET paused = ?, changed = ? WHERE name = ?",
                                (paused, now.isoformat(), args.name))
-                    rule = (*rule[:12], paused, *rule[13:-1], now.isoformat())
-            verbs = {"add": "Added", "edit": "Updated", "remove": "Removed", "pause": "Paused", "resume": "Resumed"}
+                    rule = (*rule[:12], paused, *rule[13:-2], now.isoformat(), rule[-1])
+            verbs = {"add": "Added", "edit": "Updated", "pause": "Paused", "resume": "Resumed"}
             print(c("1;32", f"{verbs[command]} {args.name}") if command in verbs else c("1", args.name))
-            if command != "remove":
-                show_reminder(rule, local, now, 3 if command == "show" else 1)
+            if command == "edit" and args.in_duration is not None and not previous_rule[-1]:
+                print("Replaced the previous schedule with a one-time delay.")
+            show_reminder(db, rule, local, now, 3 if command == "show" else 1)
             if command in ("add", "edit", "resume") and not reminder_scheduler_running():
                 print("Delivery is stopped. Run tick remind run or tick service start.")
     except ZoneInfoNotFoundError as error:
-        sys.exit(f"Unknown time zone: {error.args[0]}")
-    except (OSError, sqlite3.Error, ValueError, OverflowError, argparse.ArgumentTypeError) as error:
-        sys.exit(f"Reminder error: {error}")
+        fail(f"unknown time zone: {error.args[0]}")
+    except (ValueError, OverflowError, argparse.ArgumentTypeError) as error:
+        fail(str(error), 2)
+    except (OSError, sqlite3.Error) as error:
+        fail(f"cannot access reminders: {error}")
 
 
 def reminder_scheduler_running():
@@ -1850,20 +2129,20 @@ def deliver_reminder(args):
     description = args.description
     if args.action == "notify":
         if not CFG["notify"] or not shutil.which("notify-send"):
-            sys.exit("Desktop notifications are disabled or notify-send is unavailable.")
+            fail("Desktop notifications are disabled or notify-send is unavailable.")
         command = ["notify-send", "-a", "tick", "--", title]
         if description:
             command.append(description)
         result = subprocess.run(command, timeout=10)
         if result.returncode:
-            sys.exit("Desktop notification failed.")
+            fail("Desktop notification failed.")
         return
 
     stop = threading.Event()
     notification = _notify_persistent(title, description or "Scheduled reminder", stop, ("stop=Silence",))
     sound = CFG["sound"] and find_sound()
     if not notification["proc"] and not sound:
-        sys.exit("Neither the desktop notification nor alarm sound is available.")
+        fail("Neither the desktop notification nor alarm sound is available.")
     deadline = time.monotonic() + (CFG["alert_max_sec"] or 60)
     next_sound = 0
     try:
@@ -1879,7 +2158,7 @@ def deliver_reminder(args):
         stop_sound()
         _close_notification(notification)
     if not notification["id"] and not stop.is_set() and not _SND.get("played"):
-        sys.exit("Alarm could not be dispatched to the desktop or audio player.")
+        fail("Alarm could not be dispatched to the desktop or audio player.")
 
 
 def finish_delivery(db, identity, status, detail=""):
@@ -1903,28 +2182,39 @@ def dispatch_due_reminders(db, local, previous, now, pending, rules=None, next_d
         next_due = {}
     for rule in rules:
         name, _, _, policy, action = rule[:5]
-        description, reminder_id, changed = rule[-3:]
+        description, reminder_id, changed, due_at = rule[-4:]
         try:
-            if reminder_id not in next_due:
-                after = max(previous, datetime.fromisoformat(changed)) if changed else previous
-                zone = reminder_zone(policy, local)
-                next_due[reminder_id] = next(upcoming_reminders(rule, zone, after, 1), None)
-            due = next_due[reminder_id]
-            if due is None or due > now:
-                continue
-            zone = reminder_zone(policy, local)
-            # A short scheduling delay can span multiple occurrences. Send the latest.
-            candidate_limit = int((now - due).total_seconds()) + 2
-            for occurrence in upcoming_reminders(rule, zone, due, candidate_limit):
-                if occurrence > now:
-                    next_due[reminder_id] = occurrence
-                    break
-                due = occurrence
+            if due_at or rule[10]:
+                if reminder_id not in next_due:
+                    zone = reminder_zone(policy, local)
+                    due, wall = one_time_occurrence(rule, zone)
+                    _, available = one_time_status(db, rule, due, wall, now)
+                    next_due[reminder_id] = (available, due, wall)
+                available, due, wall = next_due[reminder_id]
+                if available is None or available > now:
+                    continue
+                next_due[reminder_id] = (None, due, wall)
             else:
-                next_due.pop(reminder_id, None)
-            wall = due.astimezone(zone).replace(tzinfo=None).isoformat()
+                if reminder_id not in next_due:
+                    after = max(previous, datetime.fromisoformat(changed)) if changed else previous
+                    zone = reminder_zone(policy, local)
+                    next_due[reminder_id] = next(upcoming_reminders(rule, zone, after, 1), None)
+                due = next_due[reminder_id]
+                if due is None or due > now:
+                    continue
+                zone = reminder_zone(policy, local)
+                # A short scheduling delay can span multiple occurrences. Send the latest.
+                candidate_limit = int((now - due).total_seconds()) + 2
+                for occurrence in upcoming_reminders(rule, zone, due, candidate_limit):
+                    if occurrence > now:
+                        next_due[reminder_id] = occurrence
+                        break
+                    due = occurrence
+                else:
+                    next_due.pop(reminder_id, None)
+                wall = due.astimezone(zone).replace(tzinfo=None).isoformat()
         except (ZoneInfoNotFoundError, ValueError, OverflowError) as error:
-            print(f"{name}: {error}", file=sys.stderr, flush=True)
+            print(error_message(f"{name}: {error}"), file=sys.stderr, flush=True)
             continue
         identity = reminder_id, wall
         already_ringing = action == "alarm" and any(key[0] == reminder_id for key in pending)
@@ -1953,7 +2243,7 @@ def run_reminder_scheduler(_args):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            sys.exit("A reminder scheduler is already running.")
+            fail("A reminder scheduler is already running.")
         stopping = threading.Event()
         old_handler = signal.signal(signal.SIGTERM, lambda *_: stopping.set())
         try:
@@ -2043,7 +2333,7 @@ def service_unit():
 def cmd_service(args):
     tool = shutil.which("systemctl")
     if not tool:
-        sys.exit("systemctl is unavailable. Use tick remind run for reminders in the foreground.")
+        fail("systemctl is unavailable. Use tick remind run for reminders in the foreground.")
     base = [tool, "--user"]
     unit = CONF_DIR.parent / "systemd/user" / SERVICE_NAME
     if args.service_cmd == "install":
@@ -2065,7 +2355,7 @@ def cmd_service(args):
         print("Run tick service start to enable it.")
         return
     if args.service_cmd in ("start", "restart") and not unit.exists():
-        sys.exit("Install the service first with tick service install.")
+        fail("Install the service first with tick service install.")
     commands = {
         "start": ["enable", "--now"], "stop": ["disable", "--now"],
         "restart": ["restart"],
@@ -2097,19 +2387,27 @@ def reminder_name(value):
     return value
 
 
+def reminder_selector(value):
+    if re.fullmatch(r":[1-9][0-9]*", value):
+        return value
+    if value.startswith(":"):
+        raise argparse.ArgumentTypeError("expected a reminder ID such as :12")
+    return reminder_name(value)
+
+
 def add_reminder_commands(sub):
     reminder = sub.add_parser(
-        "remind", help="schedule recurring reminders",
+        "remind", help="schedule one-time and recurring reminders",
         usage="tick remind <command> [options]",
-        help_rows=(("add <name>", "Save a fixed-time or interval reminder"),
+        help_rows=(("add <name>", "Save a one-time, fixed-time, or interval reminder"),
                    ("list", "List reminders and their next occurrence"),
-                   ("show <name>", "Preview the next three occurrences"),
-                   ("edit <name>", "Update an existing reminder"),
-                   ("pause <name>", "Pause indefinitely or until a deadline"),
-                   ("resume <name>", "Resume a paused reminder"),
-                   ("remove <name>", "Remove a reminder and keep its history"),
-                   ("log [name]", "Show recent delivery attempts"),
-                   ("test <name>", "Send a test alert without changing its schedule"),
+                   ("show <name|:ID>", "Preview the next three occurrences"),
+                   ("edit <name|:ID>", "Update an existing reminder"),
+                   ("pause <name|:ID>", "Pause indefinitely or until a deadline"),
+                   ("resume <name|:ID>", "Resume a paused reminder"),
+                   ("remove (rm) <name|:ID> ...", "Remove one or more reminders and keep their history"),
+                   ("log [name|:ID]", "Show recent delivery attempts"),
+                   ("test <name|:ID>", "Send a test alert without changing its schedule"),
                    ("run", "Run the scheduler in the foreground")),
         examples=(("tick remind add water", "--at 9am --days weekdays --timezone system"),),
     )
@@ -2120,16 +2418,20 @@ def add_reminder_commands(sub):
             verb, description=f"{verb.capitalize()} a reminder and preview its next occurrence.",
         )
         add_reminder_options(parser, editing=verb == "edit")
-    for verb in ("show", "remove", "pause", "resume", "test"):
+    remove = commands.add_parser("remove", aliases=["rm"],
+                                 description="Remove one or more reminders and keep their history.")
+    remove.add_argument("names", nargs="+", type=reminder_selector, metavar="NAME|:ID")
+    remove.set_defaults(func=cmd_remind)
+    for verb in ("show", "pause", "resume", "test"):
         parser = commands.add_parser(verb)
-        parser.add_argument("name", type=reminder_name)
+        parser.add_argument("name", type=reminder_selector, metavar="NAME|:ID")
         parser.set_defaults(func=cmd_remind)
         if verb == "pause":
             expiry = parser.add_mutually_exclusive_group()
-            expiry.add_argument("--for", dest="duration", help="pause for a duration, e.g. 2h, 3d, or 1M (month)")
+            expiry.add_argument("--for", dest="duration", help="pause for a duration, e.g. 2h or 1M2w3d; M = months, m = minutes")
             expiry.add_argument("--until", help="resume at a date and/or time in the reminder's zone")
     log = commands.add_parser("log")
-    log.add_argument("name", nargs="?", type=reminder_name)
+    log.add_argument("name", nargs="?", type=reminder_selector, metavar="NAME|:ID")
     log.add_argument("-n", "--limit", type=positive_int, default=20,
                      help="number of delivery attempts to show (default: 20)")
     log.set_defaults(func=cmd_remind)
@@ -2146,10 +2448,14 @@ def add_reminder_commands(sub):
 
 def add_reminder_options(add, editing):
     add.set_defaults(func=cmd_remind)
-    add.add_argument("name", type=reminder_name, help="unique reminder name, e.g. water")
+    add.add_argument("name", type=reminder_selector if editing else reminder_name,
+                     metavar="NAME|:ID" if editing else "NAME",
+                     help="saved reminder name or ID" if editing else "unique reminder name, e.g. water")
     schedule = add.add_mutually_exclusive_group(required=not editing)
     schedule.add_argument("--at", type=reminder_time, help="fixed local time, e.g. 09:30 or 9:30am")
     schedule.add_argument("--every", type=positive_duration, help="interval inside the daily window, e.g. 45m")
+    schedule.add_argument("--in", dest="in_duration", type=relative_duration, metavar="DURATION",
+                          help="alert once after a delay, e.g. 18h or 1y6M5d; M = months, m = minutes")
     add.add_argument("--between", type=reminder_window, metavar="START-END",
                      help="daily window for --every, e.g. 8am-9pm or 08:00-21:00")
     first_alert = add.add_mutually_exclusive_group()
@@ -2161,16 +2467,17 @@ def add_reminder_options(add, editing):
     start_bound = add.add_mutually_exclusive_group()
     end_bound = add.add_mutually_exclusive_group()
     start_bound.add_argument("--from", dest="from_date", type=reminder_boundary, metavar="DATE",
-                     help="first eligible date, optionally with a time")
+                     help="first eligible date, e.g. 2028-02-29 or 29 Feb 2028, optionally with a time")
     end_bound.add_argument("--until", type=reminder_boundary, metavar="DATE",
-                     help="last eligible date, optionally with a time (inclusive)")
+                     help="last eligible date (inclusive), e.g. 2028-02-29 or 29 Feb 2028, optionally with a time")
     if editing:
         start_bound.add_argument("--clear-from", dest="from_date", action="store_const", const="",
                          help="remove the start boundary")
         end_bound.add_argument("--clear-until", dest="until", action="store_const", const="",
                          help="remove the end boundary")
     days = add.add_mutually_exclusive_group()
-    days.add_argument("--date", type=calendar_date, help="run once on YYYY-MM-DD with --at")
+    days.add_argument("--date", type=reminder_date,
+                      help="run once with --at on YYYY-MM-DD, YYYY/MM/DD, 29 Feb 2028, today, tomorrow, or a weekday")
     days.add_argument("--month-day", type=month_day_number,
                       help="day of the month (1–31), skipping months without that day")
     days.add_argument("--days", type=reminder_days,
@@ -2210,6 +2517,27 @@ class TickParser(argparse.ArgumentParser):
         super().__init__(*args, **kwargs)
         self.help_rows = help_rows
         self.examples = examples
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        fail(f"{self.prog}: {message}", 2)
+
+    def invalid_value(self, action, value, reason):
+        name = action.option_strings[-1] if action.option_strings else action.dest
+        fail(invalid_value_message(name, value, reason), 2)
+
+    def _get_value(self, action, arg_string):
+        try:
+            return super()._get_value(action, arg_string)
+        except argparse.ArgumentError as error:
+            self.invalid_value(action, arg_string, error.message)
+
+    def _check_value(self, action, value):
+        if isinstance(action, argparse._SubParsersAction):
+            return super()._check_value(action, value)
+        if action.choices is not None and value not in action.choices:
+            choices = ", ".join(map(str, action.choices))
+            self.invalid_value(action, str(value), f"choose from {choices}")
 
     def format_help(self):
         if not self.help_rows:
@@ -2265,10 +2593,34 @@ _tick_complete() {
         fi
         current=$attached$current
     fi
+    if [[ ${preceding[0]} == remind && ${preceding[1]} =~ ^(remove|rm|show|edit|pause|resume|test|log)$ ]]; then
+        # Readline splits unquoted :IDs at the colon.
+        if [[ $COMP_WORDBREAKS == *:* ]]; then
+            if [[ $current == : ]]; then
+                attached=:
+            elif [[ $current =~ ^[0-9]+$ && ${preceding[-1]} == : ]]; then
+                current=:$current
+                attached=:
+                unset 'preceding[-1]'
+            fi
+        fi
+        local -a joined=()
+        local word
+        for word in "${preceding[@]}"; do
+            if [[ $word =~ ^[0-9]+$ && ${joined[-1]} == : ]]; then
+                joined[-1]=:$word
+            else
+                # Saved reminder names cannot contain literal quotes or backslashes.
+                joined+=("${word//[\"\'\\]/}")
+            fi
+        done
+        preceding=("${joined[@]}")
+        current=${current//[\"\'\\]/}
+    fi
     while IFS= read -r item; do
         COMPREPLY+=("${item#"$attached"}")
     done < <("$executable" completion _candidates -- "$current" "${preceding[@]}")
-    if (( ${#COMPREPLY[@]} )); then
+    if (( ${#COMPREPLY[@]} )) && [[ $current != :* ]]; then
         compopt -o filenames 2>/dev/null
     fi
 }
@@ -2278,10 +2630,17 @@ complete -o default -F _tick_complete tick
 ZSH_COMPLETION = r'''
 _tick_complete() {
     local -a candidates preceding
+    local current=$PREFIX
     preceding=("${words[@]:1:$((CURRENT - 2))}")
-    candidates=("${(@f)$("${words[1]}" completion _candidates -- "$PREFIX" "${preceding[@]}")}")
+    candidates=("${(@f)$("${words[1]}" completion _candidates -- "$current" "${preceding[@]}")}")
     if (( ${#candidates[@]} )) && [[ -n ${candidates[1]} ]]; then
-        compadd -a candidates
+        if [[ $current == :* ]]; then
+            compset -P ':'
+            candidates=("${(@)candidates#:}")
+            compadd -Q -a candidates
+        else
+            compadd -a candidates
+        fi
     else
         _files
     fi
@@ -2290,14 +2649,26 @@ compdef _tick_complete tick
 '''
 
 
-def personal_reminder_names():
+def personal_reminder_candidates(current, used):
     path = DATA_DIR / "reminders.sqlite3"
     if not path.is_file():
         return ()
     try:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
                                      timeout=0.1)) as db:
-            return tuple(name for (name,) in db.execute("SELECT name FROM reminders ORDER BY name"))
+            has_numbers = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'reminder_numbers'"
+            ).fetchone()
+            if not has_numbers:
+                return tuple(name for (name,) in db.execute("SELECT name FROM reminders ORDER BY name")
+                             if name not in used)
+            rows = db.execute("""SELECT name, number FROM reminders
+                                 LEFT JOIN reminder_numbers ON reminders.id = reminder_numbers.reminder_id
+                                 ORDER BY name""")
+            return tuple(selector if current.startswith(":") else name
+                         for name, number in rows
+                         if name not in used and (selector := f":{number}") not in used
+                         and (number is not None or not current.startswith(":")))
     except sqlite3.Error:
         return ()
 
@@ -2313,7 +2684,7 @@ def completion_values(action):
 
 def completion_candidates(parser, current, words):
     pending_value = None
-    positional_count = 0
+    positional_words = []
     positional_only = False
     index = 0
     while index < len(words):
@@ -2338,9 +2709,9 @@ def completion_candidates(parser, current, words):
                          if isinstance(action, argparse._SubParsersAction)), None)
         if commands is not None and word in commands.choices:
             parser = commands.choices[word]
-            positional_count = 0
+            positional_words.clear()
         else:
-            positional_count += 1
+            positional_words.append(word)
 
     if pending_value:
         return completion_values(pending_value)
@@ -2356,19 +2727,18 @@ def completion_candidates(parser, current, words):
     positionals = [action for action in parser._actions if not action.option_strings]
     if parser.prog == "tick completion" and words == ["completion", "install"]:
         return ("bash", "zsh")
-    if positional_count < len(positionals):
-        action = positionals[positional_count]
-        if (action.type is reminder_name
-                and parser.prog.partition(" remind ")[2] in ("show", "edit", "pause", "resume", "remove", "log", "test")):
-            return personal_reminder_names()
-        return completion_values(action)
+    for index, action in enumerate(positionals):
+        if index == len(positional_words) or action.nargs == "+":
+            if action.type is reminder_selector:
+                return personal_reminder_candidates(current, positional_words)
+            return completion_values(action)
     return ()
 
 
 def install_completion(words):
     shell = words[0] if words else Path(os.environ.get("SHELL", "")).name
     if len(words) > 1 or shell not in ("bash", "zsh"):
-        sys.exit("Usage: tick completion install [bash|zsh]")
+        fail("expected bash or zsh. Run tick completion install --help for usage.", 2)
     directory = Path(os.environ.get("ZDOTDIR") or Path.home()) if shell == "zsh" else Path.home()
     rc = directory / f".{shell}rc"
     source = f"source <(tick completion {shell})"
@@ -2390,7 +2760,7 @@ def install_completion(words):
             else:
                 print(f"{shell} completion is already configured in {rc}")
     except (OSError, UnicodeError) as error:
-        sys.exit(f"Could not update {rc}: {error}")
+        fail(f"Could not update {rc}: {error}")
     print("Open a new shell to use Tab completion.")
 
 
@@ -2508,9 +2878,9 @@ def cmd_update(_args):
             compile(payload, str(path), "exec")
             install_tick_release(path, previous, payload, version)
     except BlockingIOError:
-        sys.exit("Another tick update is already running.")
+        fail("Another tick update is already running.")
     except (OSError, ValueError, SyntaxError, subprocess.SubprocessError) as error:
-        sys.exit(f"Update failed: {error}")
+        fail(f"Update failed: {error}")
 
 
 def main():
